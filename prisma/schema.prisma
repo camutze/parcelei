@@ -1,0 +1,559 @@
+// =============================================================================
+// PARCELEI — schema.prisma
+// Alvo: Prisma ORM 7 + PostgreSQL (Docker em dev; Neon/Hyperdrive em produção)
+//
+// Convenções:
+//   * Dinheiro ......... Decimal @db.Decimal(10, 2)   (Regra de Ouro nº 1)
+//   * Taxas ............ Decimal @db.Decimal(7, 6)    (0.050000 = 5%)
+//   * Vencimentos ...... DateTime @db.Date            (data pura, sem fuso horário)
+//   * Tabelas .......... snake_case no plural via @@map
+//   * Dados financeiros nunca são apagados em cascata (padrão Restrict).
+//
+// Valores DERIVADOS (calculados em tempo de leitura, nunca gravados):
+//   * ATRASADA / INADIMPLENTE  -> hoje > dataVencimento e saldo > 0
+//   * multa e juros de mora    -> RF19
+//   * saldo devedor            -> valorOriginal - soma(valorAmortizado CONFIRMADO)
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Prisma 7: a URL fica em prisma.config.ts
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+enum Papel {
+  CREDOR
+  DEVEDOR
+}
+
+enum CanalConvite {
+  EMAIL
+  WHATSAPP
+  LINK
+}
+
+enum TipoOperacao {
+  EMPRESTIMO
+  VENDA
+}
+
+enum SistemaAmortizacao {
+  PRICE // parcelas iguais (juros compostos)
+  JUROS_SIMPLES // juros sobre o principal original
+}
+
+enum ModoAssinatura {
+  DIGITAL // devedor baixa, assina com testemunha e faz upload (RF12)
+  FISICA_CARTORIO // bypass: exige RegistroCartorio (RF15)
+}
+
+// Máquina de estados da Operação:
+// RASCUNHO -> AGUARDANDO_ASSINATURA -> EM_ANALISE_CONTRATO -> ATIVA
+//   -> AGUARDANDO_QUITACAO (todas as parcelas pagas; falta o termo, RF16)
+//   -> QUITADA (termo anexado, RF17)
+// Saídas laterais: CANCELADA (antes de ATIVA) | RENEGOCIADA (substituída por outra)
+enum StatusOperacao {
+  RASCUNHO
+  AGUARDANDO_ASSINATURA
+  EM_ANALISE_CONTRATO
+  ATIVA
+  AGUARDANDO_QUITACAO
+  QUITADA
+  RENEGOCIADA
+  CANCELADA
+}
+
+// ATRASADA não existe aqui de propósito: é derivada da data.
+enum StatusParcela {
+  PENDENTE
+  AGUARDANDO_CONFERENCIA
+  PARCIALMENTE_PAGA
+  PAGA
+  CANCELADA
+}
+
+enum MetodoPagamento {
+  PIX
+  DINHEIRO
+  TRANSFERENCIA
+  OUTROS
+}
+
+enum OrigemPagamento {
+  BAIXA_MANUAL // credor registrou (RF20)
+  COMPROVANTE_DEVEDOR // devedor enviou comprovante (RF26)
+  ANTECIPACAO // parte de uma antecipação (RF27)
+}
+
+enum StatusConferencia {
+  AGUARDANDO_CONFERENCIA
+  CONFIRMADO
+  REJEITADO
+}
+
+enum StatusAntecipacao {
+  SOLICITADA
+  CONFIRMADA
+  REJEITADA
+  CANCELADA
+}
+
+enum TipoDocumento {
+  CONTRATO_GERADO
+  CONTRATO_ASSINADO
+  TERMO_QUITACAO
+  COMPROVANTE_PAGAMENTO
+}
+
+enum StatusAnaliseDocumento {
+  NAO_APLICAVEL
+  AGUARDANDO_ANALISE
+  APROVADO
+  REJEITADO
+}
+
+enum TipoMovimentacaoEstoque {
+  ENTRADA
+  SAIDA_VENDA
+  ESTORNO_CANCELAMENTO
+  AJUSTE
+}
+
+enum StatusSincronizacaoAgenda {
+  NAO_SINCRONIZADO
+  PENDENTE // precisa criar/atualizar/remover o evento (fila de retry)
+  SINCRONIZADO
+  REMOVIDO
+  ERRO
+}
+
+// =============================================================================
+// MÓDULO 1 — AUTENTICAÇÃO (RF01)
+// =============================================================================
+
+// Identidade de login. Um Usuario existe somente para quem acessa o sistema.
+model Usuario {
+  id            String    @id @default(uuid())
+  nome          String
+  email         String    @unique // normalizar para minúsculas na aplicação
+  senhaHash     String? // nulo se o login for só via Google
+  papel         Papel
+  ativo         Boolean   @default(true)
+  ultimoLoginEm DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  contasOAuth   ContaOAuth[]
+  perfilDevedor Devedor?     @relation("UsuarioDevedor")
+
+  // Relações de quem é CREDOR
+  devedoresGerenciados Devedor[]             @relation("CredorDevedores")
+  produtos             Produto[]
+  operacoesComoCredor  Operacao[]
+  convitesEmitidos     Convite[]
+  movimentacoesEstoque MovimentacaoEstoque[]
+
+  // Trilha de auditoria (quem fez o quê)
+  documentosEnviados      Documento[]   @relation("DocumentoEnviadoPor")
+  documentosAnalisados    Documento[]   @relation("DocumentoAnalisadoPor")
+  pagamentosRegistrados   Pagamento[]   @relation("PagamentoRegistradoPor")
+  pagamentosConferidos    Pagamento[]   @relation("PagamentoConferidoPor")
+  antecipacoesSolicitadas Antecipacao[] @relation("AntecipacaoSolicitadaPor")
+  antecipacoesConferidas  Antecipacao[] @relation("AntecipacaoConferidaPor")
+
+  @@map("usuarios")
+}
+
+// Contas externas (Google). Segredos ficam isolados da tabela de usuários.
+model ContaOAuth {
+  id                  String    @id @default(uuid())
+  usuarioId           String
+  provedor            String // "google"
+  provedorContaId     String // claim "sub" do Google
+  email               String?
+  escopos             String?
+  refreshTokenCifrado String? // AES-256-GCM; usado pela Calendar API (RF28)
+  accessTokenCifrado  String?
+  accessTokenExpiraEm DateTime?
+  calendarId          String    @default("primary")
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+
+  @@unique([provedor, provedorContaId])
+  @@unique([usuarioId, provedor])
+  @@map("contas_oauth")
+}
+
+// =============================================================================
+// MÓDULO 2 — CLIENTES (RF02–RF06)
+// =============================================================================
+
+// Perfil do cliente. Pode existir SEM Usuario (cliente offline, modo híbrido).
+// No painel do devedor, toda query filtra por Devedor.id da sessão (Regra nº 2).
+model Devedor {
+  id        String  @id @default(uuid())
+  credorId  String
+  usuarioId String? @unique // preenchido quando o cliente conclui o onboarding
+
+  // Qualificação contratual
+  nomeCompleto  String
+  cpf           String? @db.Char(11) // só dígitos; pode faltar até o onboarding
+  rg            String?
+  nacionalidade String?
+  estadoCivil   String?
+  profissao     String?
+
+  // Contato
+  email    String? // também usado como convidado no Google Calendar (RF29)
+  telefone String? // formato E.164, ex: +5541999999999
+
+  // Endereço
+  cep         String? @db.Char(8)
+  logradouro  String?
+  numero      String?
+  complemento String?
+  bairro      String?
+  cidade      String?
+  uf          String? @db.Char(2)
+
+  observacoes String?
+  ativo       Boolean   @default(true) // soft delete (RF02)
+  inativadoEm DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  credor  Usuario  @relation("CredorDevedores", fields: [credorId], references: [id])
+  usuario Usuario? @relation("UsuarioDevedor", fields: [usuarioId], references: [id])
+
+  operacoes Operacao[]
+  convites  Convite[]
+
+  @@unique([credorId, cpf])
+  @@index([credorId, ativo, nomeCompleto])
+  @@map("devedores")
+}
+
+// Link de onboarding (RF03). Guardamos só o HASH do token, nunca o token puro.
+model Convite {
+  id          String       @id @default(uuid())
+  devedorId   String
+  criadoPorId String
+  tokenHash   String       @unique // SHA-256 do token enviado no link
+  canal       CanalConvite
+  expiraEm    DateTime // createdAt + 72h
+  usadoEm     DateTime?
+  revogadoEm  DateTime?
+  createdAt   DateTime     @default(now())
+
+  devedor   Devedor @relation(fields: [devedorId], references: [id], onDelete: Cascade)
+  criadoPor Usuario @relation(fields: [criadoPorId], references: [id])
+
+  @@index([devedorId])
+  @@map("convites")
+}
+
+// =============================================================================
+// MÓDULO 3 — ESTOQUE (RF07–RF08)
+// =============================================================================
+
+model Produto {
+  id                String   @id @default(uuid())
+  credorId          String
+  nome              String
+  descricao         String?
+  numeroSerie       String?
+  quantidadeEstoque Int      @default(0) // CHECK >= 0 via SQL na migration
+  valorCusto        Decimal  @db.Decimal(10, 2)
+  valorVenda        Decimal  @db.Decimal(10, 2)
+  ativo             Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  credor        Usuario               @relation(fields: [credorId], references: [id])
+  itensOperacao ItemOperacao[]
+  movimentacoes MovimentacaoEstoque[]
+
+  @@index([credorId, ativo, nome])
+  @@map("produtos")
+}
+
+// Livro-razão do estoque: toda variação de quantidade deixa rastro.
+// Permite estornar a baixa se uma VENDA for cancelada.
+model MovimentacaoEstoque {
+  id              String                  @id @default(uuid())
+  produtoId       String
+  operacaoId      String?
+  registradoPorId String
+  tipo            TipoMovimentacaoEstoque
+  quantidade      Int // positiva = entrada; negativa = saída
+  observacao      String?
+  createdAt       DateTime                @default(now())
+
+  produto       Produto   @relation(fields: [produtoId], references: [id])
+  operacao      Operacao? @relation(fields: [operacaoId], references: [id], onDelete: Restrict)
+  registradoPor Usuario   @relation(fields: [registradoPorId], references: [id])
+
+  @@index([produtoId, createdAt])
+  @@map("movimentacoes_estoque")
+}
+
+// =============================================================================
+// MÓDULO 4 — OPERAÇÕES E PARCELAS (RF09–RF10)
+// =============================================================================
+
+model Operacao {
+  id     String @id @default(uuid())
+  numero Int    @unique @default(autoincrement()) // exibido como OP-2026-0001
+
+  credorId  String
+  devedorId String
+
+  tipo               TipoOperacao
+  status             StatusOperacao     @default(RASCUNHO)
+  sistemaAmortizacao SistemaAmortizacao @default(PRICE)
+  modoAssinatura     ModoAssinatura     @default(DIGITAL)
+  descricao          String?
+
+  // Parâmetros financeiros (RF09)
+  valorPrincipal         Decimal  @db.Decimal(10, 2)
+  taxaJurosMensal        Decimal  @db.Decimal(7, 6) // 0.050000 = 5% a.m.
+  multaAtrasoPercentual  Decimal  @default(0) @db.Decimal(7, 6) // 0.020000 = 2%
+  jurosMoraDiario        Decimal  @default(0) @db.Decimal(7, 6) // 0.000330 = 0,033% a.d.
+  quantidadeParcelas     Int
+  dataPrimeiroVencimento DateTime @db.Date
+
+  // Renegociação: a operação nova aponta para a original (RF30)
+  operacaoOrigemId String?
+
+  ativadaEm          DateTime?
+  quitadaEm          DateTime?
+  canceladaEm        DateTime?
+  motivoCancelamento String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  credor         Usuario    @relation(fields: [credorId], references: [id])
+  devedor        Devedor    @relation(fields: [devedorId], references: [id])
+  operacaoOrigem Operacao?  @relation("Renegociacao", fields: [operacaoOrigemId], references: [id], onDelete: Restrict)
+  renegociacoes  Operacao[] @relation("Renegociacao")
+
+  itens                ItemOperacao[]
+  parcelas             Parcela[]
+  documentos           Documento[]
+  testemunhas          Testemunha[]
+  registroCartorio     RegistroCartorio?
+  antecipacoes         Antecipacao[]
+  movimentacoesEstoque MovimentacaoEstoque[]
+
+  @@index([credorId, status])
+  @@index([devedorId, status])
+  @@map("operacoes")
+}
+
+// Itens vendidos numa operação VENDA. Guarda "foto" dos preços no momento da venda.
+model ItemOperacao {
+  id                 String  @id @default(uuid())
+  operacaoId         String
+  produtoId          String
+  quantidade         Int
+  valorUnitario      Decimal @db.Decimal(10, 2) // preço de venda praticado
+  valorCustoUnitario Decimal @db.Decimal(10, 2) // custo na data (lucro real)
+  numeroSerie        String? // unidade específica entregue
+
+  operacao Operacao @relation(fields: [operacaoId], references: [id], onDelete: Cascade)
+  produto  Produto  @relation(fields: [produtoId], references: [id])
+
+  @@index([operacaoId])
+  @@map("itens_operacao")
+}
+
+// Obrigação financeira. Valores gravados aqui são IMUTÁVEIS após a ativação.
+model Parcela {
+  id             String   @id @default(uuid())
+  operacaoId     String
+  numero         Int // 1..N
+  dataVencimento DateTime @db.Date
+
+  valorPrincipal Decimal @db.Decimal(10, 2)
+  valorJuros     Decimal @db.Decimal(10, 2)
+  valorOriginal  Decimal @db.Decimal(10, 2) // principal + juros
+
+  status StatusParcela @default(PENDENTE)
+  pagaEm DateTime?
+
+  // Google Calendar (RF28–RF30)
+  googleEventId        String?
+  statusAgenda         StatusSincronizacaoAgenda @default(NAO_SINCRONIZADO)
+  agendaSincronizadaEm DateTime?
+  agendaErro           String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  operacao   Operacao    @relation(fields: [operacaoId], references: [id])
+  pagamentos Pagamento[]
+
+  @@unique([operacaoId, numero])
+  @@index([status, dataVencimento])
+  @@index([statusAgenda])
+  @@map("parcelas")
+}
+
+// =============================================================================
+// MÓDULO 5 — CONTRATOS (RF11–RF17)
+// =============================================================================
+
+model Testemunha {
+  id           String   @id @default(uuid())
+  operacaoId   String
+  nomeCompleto String
+  cpf          String   @db.Char(11)
+  createdAt    DateTime @default(now())
+
+  operacao Operacao @relation(fields: [operacaoId], references: [id], onDelete: Cascade)
+
+  @@index([operacaoId])
+  @@map("testemunhas")
+}
+
+// Obrigatório quando modoAssinatura = FISICA_CARTORIO (RF15).
+// O "obrigatório condicional" é validado na aplicação (Zod) + trigger/CHECK em SQL.
+model RegistroCartorio {
+  id             String   @id @default(uuid())
+  operacaoId     String   @unique
+  nomeCartorio   String
+  comarca        String?
+  numeroRegistro String // nº do protocolo/registro
+  livro          String?
+  folha          String?
+  dataRegistro   DateTime @db.Date
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  operacao Operacao @relation(fields: [operacaoId], references: [id])
+
+  @@map("registros_cartorio")
+}
+
+// Arquivo guardado no Cloudflare R2. O Postgres só guarda a chave e os metadados.
+// operacaoId é sempre obrigatório: a checagem de acesso (Regra nº 2) é sempre
+// Documento -> Operacao -> devedorId.
+model Documento {
+  id            String  @id @default(uuid())
+  operacaoId    String
+  pagamentoId   String? // comprovante de uma baixa/envio
+  antecipacaoId String? // comprovante de uma antecipação
+  enviadoPorId  String
+
+  tipo         TipoDocumento
+  nomeArquivo  String
+  storageKey   String        @unique // chave no bucket R2
+  mimeType     String
+  tamanhoBytes Int
+  hashSha256   String?       @db.Char(64) // integridade/prova do arquivo
+
+  // Usado para CONTRATO_ASSINADO (RF13)
+  statusAnalise  StatusAnaliseDocumento @default(NAO_APLICAVEL)
+  motivoRejeicao String?
+  analisadoEm    DateTime?
+  analisadoPorId String?
+
+  createdAt DateTime @default(now())
+
+  operacao     Operacao     @relation(fields: [operacaoId], references: [id])
+  pagamento    Pagamento?   @relation(fields: [pagamentoId], references: [id], onDelete: Restrict)
+  antecipacao  Antecipacao? @relation(fields: [antecipacaoId], references: [id], onDelete: Restrict)
+  enviadoPor   Usuario      @relation("DocumentoEnviadoPor", fields: [enviadoPorId], references: [id])
+  analisadoPor Usuario?     @relation("DocumentoAnalisadoPor", fields: [analisadoPorId], references: [id], onDelete: Restrict)
+
+  @@index([operacaoId, tipo])
+  @@index([pagamentoId])
+  @@index([antecipacaoId])
+  @@map("documentos")
+}
+
+// =============================================================================
+// MÓDULO 6 e 7 — PAGAMENTOS, CONCILIAÇÃO E ANTECIPAÇÃO (RF18–RF27)
+// =============================================================================
+
+// Cada entrada real de dinheiro. Registro APPEND-ONLY: valores nunca são editados;
+// um erro se corrige rejeitando o registro, sem apagar.
+//
+// Identidade contábil (CHECK em SQL na migration):
+//   valorAmortizado = valorPago - valorMulta - valorJurosMora + valorDesconto
+// A parcela vira PAGA quando soma(valorAmortizado CONFIRMADO) >= valorOriginal.
+model Pagamento {
+  id            String  @id @default(uuid())
+  parcelaId     String
+  antecipacaoId String?
+
+  origem            OrigemPagamento
+  metodoPagamento   MetodoPagamento // obrigatório (Regra nº 3 / RF21)
+  statusConferencia StatusConferencia
+
+  valorPago       Decimal @db.Decimal(10, 2) // o que entrou no caixa
+  valorMulta      Decimal @default(0) @db.Decimal(10, 2)
+  valorJurosMora  Decimal @default(0) @db.Decimal(10, 2)
+  valorDesconto   Decimal @default(0) @db.Decimal(10, 2) // abatimento de juros (RF27)
+  valorAmortizado Decimal @db.Decimal(10, 2) // quanto abate do valorOriginal
+
+  dataPagamento DateTime // quando o dinheiro de fato se moveu (RF23)
+  observacao    String?
+
+  registradoPorId String
+  conferidoPorId  String?
+  conferidoEm     DateTime?
+  motivoRejeicao  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  parcela       Parcela      @relation(fields: [parcelaId], references: [id])
+  antecipacao   Antecipacao? @relation(fields: [antecipacaoId], references: [id], onDelete: Restrict)
+  registradoPor Usuario      @relation("PagamentoRegistradoPor", fields: [registradoPorId], references: [id])
+  conferidoPor  Usuario?     @relation("PagamentoConferidoPor", fields: [conferidoPorId], references: [id], onDelete: Restrict)
+  comprovantes  Documento[]
+
+  @@index([parcelaId, statusConferencia])
+  @@index([dataPagamento, metodoPagamento])
+  @@map("pagamentos")
+}
+
+// Agrupa várias parcelas pagas antecipadamente num único PIX/comprovante (RF27).
+// A simulação em tempo real NÃO é gravada; só a solicitação efetiva.
+model Antecipacao {
+  id              String            @id @default(uuid())
+  operacaoId      String
+  solicitadaPorId String
+  conferidaPorId  String?
+  status          StatusAntecipacao @default(SOLICITADA)
+  dataReferencia  DateTime          @db.Date // data usada para trazer a valor presente
+
+  valorBruto    Decimal @db.Decimal(10, 2) // soma dos valorOriginal selecionados
+  valorDesconto Decimal @db.Decimal(10, 2) // juros futuros abatidos
+  valorLiquido  Decimal @db.Decimal(10, 2) // quanto o devedor paga
+
+  conferidaEm    DateTime?
+  motivoRejeicao String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  operacao      Operacao    @relation(fields: [operacaoId], references: [id])
+  solicitadaPor Usuario     @relation("AntecipacaoSolicitadaPor", fields: [solicitadaPorId], references: [id])
+  conferidaPor  Usuario?    @relation("AntecipacaoConferidaPor", fields: [conferidaPorId], references: [id], onDelete: Restrict)
+  pagamentos    Pagamento[]
+  documentos    Documento[]
+
+  @@index([operacaoId, status])
+  @@map("antecipacoes")
+}

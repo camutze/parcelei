@@ -1,0 +1,26 @@
+# PostgreSQL local para desenvolvimento do Parcelei.
+# Em produção (spec v3.0) o banco será Neon/Supabase via Cloudflare Hyperdrive;
+# o Prisma fala Postgres nos dois casos, então o schema é o mesmo.
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: parcelei-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-parcelei}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-parcelei_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-parcelei}
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - parcelei_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  parcelei_pgdata:
